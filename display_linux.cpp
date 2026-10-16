@@ -56,6 +56,10 @@ bool linux_display::init(void* pfdata)
 	if (!strcmp(m_ds.api, "drmkms"))
 		method = CUSTOM_VIDEO_TIMING_DRMKMS;
 #endif
+#ifdef SR_WITH_WAYLAND
+	if (!strcmp(m_ds.api, "wayland"))
+		method = CUSTOM_VIDEO_TIMING_WAYLAND;
+#endif
 
 	set_factory(new custom_video);
 	set_custom_video(factory()->make(m_ds.screen, NULL, method, &m_ds.vs));

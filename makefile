@@ -6,7 +6,6 @@ TARGET_LIB = libswitchres
 DRMHOOK_LIB = libdrmhook
 GRID = grid
 SRC = monitor.cpp modeline.cpp switchres.cpp display.cpp custom_video.cpp log.cpp switchres_wrapper.cpp edid.cpp
-OBJS = $(SRC:.cpp=.o)
 
 CROSS_COMPILE ?=
 CXX ?= g++
@@ -69,6 +68,19 @@ else
     endif
 endif
 
+HAS_VALID_WAYLAND := $(shell $(PKG_CONFIG) --silence-errors --libs wayland-client wayland-scanner; echo $$?)
+ifeq ($(HAS_VALID_WAYLAND),1)
+    $(info Switchres needs wayland-client and wayland-scanner. Wayland support is disabled)
+else
+    $(info Wayland support enabled)
+    WAYLAND_SCANNER := $(shell $(PKG_CONFIG) --variable=wayland_scanner wayland-scanner)
+    WAYLAND_PROTOCOL = wlr-output-management-unstable-v1
+    CPPFLAGS += -DSR_WITH_WAYLAND
+    EXTRA_LIBS += wayland-client
+    SRC += custom_video_wayland.cpp
+    PROTOCOL_OBJS = $(WAYLAND_PROTOCOL)-protocol.o
+endif
+
 # SDL2 misses a test for drm as drm.h is required
 HAS_VALID_SDL2 := $(shell $(PKG_CONFIG) --silence-errors --libs "sdl2 >= 2.0.16"; echo $$?)
 ifeq ($(HAS_VALID_SDL2),1)
@@ -121,15 +133,30 @@ Libs: -L$${libdir} -ldl -lswitchres
 endef
 
 
+.DEFAULT_GOAL := all
+
+OBJS = $(SRC:.cpp=.o) $(PROTOCOL_OBJS)
+
 %.o : %.cpp
 	$(FINAL_CXX) -c $(CPPFLAGS) $< -o $@
 
-all: $(SRC:.cpp=.o) $(MAIN).cpp $(TARGET_LIB) prepare_pkg_config
+$(WAYLAND_PROTOCOL)-client-protocol.h: protocols/$(WAYLAND_PROTOCOL).xml
+	$(WAYLAND_SCANNER) client-header $< $@
+
+$(WAYLAND_PROTOCOL)-protocol.c: protocols/$(WAYLAND_PROTOCOL).xml
+	$(WAYLAND_SCANNER) private-code $< $@
+
+$(WAYLAND_PROTOCOL)-protocol.o: $(WAYLAND_PROTOCOL)-protocol.c
+	$(CROSS_COMPILE)$(CC) -c -fPIC $(shell $(PKG_CONFIG) --cflags wayland-client) $< -o $@
+
+custom_video_wayland.o: $(WAYLAND_PROTOCOL)-client-protocol.h
+
+all: $(OBJS) $(MAIN).cpp $(TARGET_LIB) prepare_pkg_config
 	@echo $(OSFLAG)
-	$(FINAL_CXX) $(CPPFLAGS) $(CXXFLAGS) $(SRC:.cpp=.o) $(MAIN).cpp $(LIBS) -o $(STANDALONE)
+	$(FINAL_CXX) $(CPPFLAGS) $(CXXFLAGS) $(OBJS) $(MAIN).cpp $(LIBS) -o $(STANDALONE)
 
 $(TARGET_LIB): $(OBJS)
-	$(FINAL_CXX) $(LDFLAGS) $(CPPFLAGS) $(LIB_CPPFLAGS) -o $@.$(DYNAMIC_LIB_EXT) $^
+	$(FINAL_CXX) $(LDFLAGS) $(CPPFLAGS) $(LIB_CPPFLAGS) -o $@.$(DYNAMIC_LIB_EXT) $^ $(LIBS)
 	$(FINAL_CXX) -c $(CPPFLAGS) -DSR_WIN32_STATIC switchres_wrapper.cpp -o switchres_wrapper.o
 	$(FINAL_AR) rcs $@.$(STATIC_LIB_EXT) $(^)
 
@@ -141,6 +168,7 @@ $(GRID):
 
 clean:
 	$(REMOVE) $(OBJS) $(STANDALONE) $(TARGET_LIB).*
+	$(REMOVE) *-client-protocol.h *-protocol.c
 	$(REMOVE) switchres.pc
 
 prepare_pkg_config:

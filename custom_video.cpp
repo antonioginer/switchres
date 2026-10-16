@@ -15,6 +15,7 @@
 
 
 #include <stdio.h>
+#include <stdlib.h>
 #include "custom_video.h"
 #include "log.h"
 
@@ -29,6 +30,10 @@
 #endif
 #ifdef SR_WITH_KMSDRM
 #include "custom_video_drmkms.h"
+#endif
+
+#ifdef SR_WITH_WAYLAND
+#include "custom_video_wayland.h"
 #endif
 #endif
 
@@ -97,6 +102,16 @@ custom_video *custom_video::make(char *device_name, char *device_id, int method,
 #elif defined(__linux__)
 	if (device_id != NULL)
 		log_info("Device value is %s.\n", device_id);
+
+#ifdef SR_WITH_WAYLAND
+	// Under Wayland, Xwayland only emulates XRANDR modes: the compositor must be asked instead
+	if (method == CUSTOM_VIDEO_TIMING_WAYLAND || (method == 0 && getenv("WAYLAND_DISPLAY") != NULL))
+	{
+		m_custom_video = new wayland_timing(device_name, vs);
+		m_custom_method = CUSTOM_VIDEO_TIMING_WAYLAND;
+		return m_custom_video;
+	}
+#endif /* SR_WITH_WAYLAND */
 
 #ifdef SR_WITH_XRANDR
 	if (method == CUSTOM_VIDEO_TIMING_XRANDR || method == 0)
