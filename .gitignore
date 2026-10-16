@@ -8,3 +8,5 @@ switchres_main
 grid
 switchres
 switchres.pc
+*-client-protocol.h
+*-protocol.c
