@@ -73,6 +73,11 @@ static void mode_preferred(void *data, zwlr_output_mode_v1 *)
 
 static void mode_finished(void *data, zwlr_output_mode_v1 *);
 
+static void mode_name(void *data, zwlr_output_mode_v1 *, const char *name)
+{
+	((wayland_mode *)data)->name = name;
+}
+
 static void mode_timings(void *data, zwlr_output_mode_v1 *, uint32_t clock,
 	uint32_t hdisplay, uint32_t hsync_start, uint32_t hsync_end, uint32_t htotal,
 	uint32_t vdisplay, uint32_t vsync_start, uint32_t vsync_end, uint32_t vtotal, uint32_t flags)
@@ -88,6 +93,7 @@ static const zwlr_output_mode_v1_listener mode_listener =
 	mode_refresh,
 	mode_preferred,
 	mode_finished,
+	mode_name,
 	mode_timings,
 };
 
@@ -259,6 +265,11 @@ static bool same_timings(const wl_timings *a, const wl_timings *b)
 		(a->flags & (WL_FLAG_INTERLACE | WL_FLAG_DBLSCAN)) == (b->flags & (WL_FLAG_INTERLACE | WL_FLAG_DBLSCAN)) &&
 		((a->flags & WL_FLAG_PHSYNC) != 0) == ((b->flags & WL_FLAG_PHSYNC) != 0) &&
 		((a->flags & WL_FLAG_PVSYNC) != 0) == ((b->flags & WL_FLAG_PVSYNC) != 0);
+}
+
+static bool is_sr_mode(const wayland_mode *m)
+{
+	return m->name.compare(0, 3, "SR-") == 0;
 }
 
 //============================================================
@@ -500,10 +511,7 @@ wayland_mode *wayland_timing::find_mode(modeline *mode)
 	{
 		wl_timings t;
 		modeline_to_timings(mode, &t);
-		for (auto m : m_head->modes)
-			if (m->has_timings && same_timings(&m->timings, &t))
-				return m;
-		return nullptr;
+		return find_mode(&t, false);
 	}
 
 	// No timings: only modes reported by get_timing can be matched, a
@@ -517,6 +525,74 @@ wayland_mode *wayland_timing::find_mode(modeline *mode)
 			return m;
 
 	return nullptr;
+}
+
+wayland_mode *wayland_timing::find_mode(const wl_timings *t, bool sr_only)
+{
+	if (m_head == nullptr)
+		return nullptr;
+
+	// Prefer our own modes when several share the same timings
+	wayland_mode *found = nullptr;
+	for (auto m : m_head->modes)
+		if (m->has_timings && same_timings(&m->timings, t) && (!sr_only || is_sr_mode(m)))
+		{
+			if (is_sr_mode(m))
+				return m;
+			if (found == nullptr)
+				found = m;
+		}
+
+	return found;
+}
+
+//============================================================
+//  wayland_timing::remove_mode
+//============================================================
+
+bool wayland_timing::remove_mode(wayland_mode *mode)
+{
+	if (mode == m_head->current_mode)
+	{
+		log_verbose("Wayland: <%d> (remove_mode) %s is in use, kept\n", m_id, mode->name.c_str());
+		return false;
+	}
+
+	log_verbose("Wayland: <%d> (remove_mode) removing %s\n", m_id, mode->name.c_str());
+	std::string name = mode->name;
+	zwlr_output_head_v1_remove_custom_mode(m_head->obj, mode->obj);
+
+	// The mode object is finished by the compositor on success
+	if (wl_display_roundtrip(m_display) < 0)
+		return false;
+
+	for (auto m : m_head->modes)
+		if (m == mode)
+		{
+			log_error("Wayland: <%d> (remove_mode) [ERROR] the compositor kept %s\n", m_id, name.c_str());
+			return false;
+		}
+
+	return true;
+}
+
+//============================================================
+//  wayland_timing::collect_created
+//============================================================
+
+void wayland_timing::collect_created()
+{
+	// Remove the SR- modes created earlier which are no longer in use
+	for (auto it = m_created.begin(); it != m_created.end(); )
+	{
+		wayland_mode *m = find_mode(&*it, true);
+		if (m == nullptr)
+			it = m_created.erase(it);
+		else if (m != m_head->current_mode && remove_mode(m))
+			it = m_created.erase(it);
+		else
+			++it;
+	}
 }
 
 //============================================================
@@ -549,9 +625,11 @@ bool wayland_timing::apply(modeline *mode, wayland_mode *existing)
 			{
 				wl_timings t;
 				modeline_to_timings(mode, &t);
+				char name[32];
+				snprintf(name, sizeof(name), "SR-%d_%dx%d@%.02f%s", m_id, mode->hactive, mode->vactive, mode->vfreq, mode->interlace ? "i" : "");
 				zwlr_output_configuration_head_v1_set_custom_timings(config_head, t.clock,
 					t.hdisplay, t.hsync_start, t.hsync_end, t.htotal,
-					t.vdisplay, t.vsync_start, t.vsync_end, t.vtotal, t.flags);
+					t.vdisplay, t.vsync_start, t.vsync_end, t.vtotal, t.flags, name);
 			}
 		}
 
@@ -601,8 +679,28 @@ bool wayland_timing::add_mode(modeline *mode)
 
 bool wayland_timing::delete_mode(modeline *mode)
 {
-	// The compositor drops user modes on its own
-	return mode != nullptr;
+	if (mode == nullptr)
+		return false;
+
+	if (m_manager_version < WAYLAND_TIMINGS_VERSION || !sync())
+		return true;
+
+	wl_timings t;
+	modeline_to_timings(mode, &t);
+
+	// Only our own modes can be removed, others are left alone
+	wayland_mode *m = find_mode(&t, true);
+	bool removed = (m == nullptr) || remove_mode(m);
+
+	for (auto it = m_created.begin(); it != m_created.end(); ++it)
+		if (same_timings(&*it, &t))
+		{
+			if (removed)
+				m_created.erase(it);
+			break;
+		}
+
+	return removed;
 }
 
 //============================================================
@@ -611,7 +709,40 @@ bool wayland_timing::delete_mode(modeline *mode)
 
 bool wayland_timing::update_mode(modeline *mode)
 {
+	// New timings make a new mode on the next set_timing, the previous one is
+	// collected once no longer in use
 	return mode != nullptr;
+}
+
+//============================================================
+//  wayland_timing::process_modelist
+//============================================================
+
+bool wayland_timing::process_modelist(std::vector<modeline *> modelist)
+{
+	bool error = false;
+
+	for (auto &mode : modelist)
+	{
+		bool result = true;
+
+		if (mode->type & MODE_DELETE)
+			result = delete_mode(mode);
+		else if (mode->type & MODE_ADD)
+			result = add_mode(mode);
+		else if (mode->type & MODE_UPDATE)
+			result = update_mode(mode);
+
+		if (result)
+			mode->type &= ~MODE_ERROR;
+		else
+		{
+			mode->type |= MODE_ERROR;
+			error = true;
+		}
+	}
+
+	return !error;
 }
 
 //============================================================
@@ -654,6 +785,22 @@ bool wayland_timing::set_timing(modeline *mode)
 	{
 		log_error("Wayland: <%d> (set_timing) [ERROR] the compositor rejected the mode\n", m_id);
 		return false;
+	}
+
+	if (m_manager_version >= WAYLAND_TIMINGS_VERSION)
+	{
+		wl_timings t;
+		modeline_to_timings(mode, &t);
+
+		// Keep track of the SR- mode we just created
+		wayland_mode *m = find_mode(&t, true);
+		bool known = false;
+		for (auto &c : m_created)
+			known |= same_timings(&c, &t);
+		if (m != nullptr && !known)
+			m_created.push_back(t);
+
+		collect_created();
 	}
 
 	return true;
@@ -711,6 +858,9 @@ bool wayland_timing::get_timing(modeline *mode)
 	mode->type |= CUSTOM_VIDEO_TIMING_WAYLAND;
 	if (m == m_head->current_mode)
 		mode->type |= MODE_DESKTOP;
+
+	if (is_sr_mode(m))
+		log_verbose("Wayland: <%d> (get_timing) [WARNING] modeline %s detected\n", m_id, m->name.c_str());
 
 	return true;
 }

@@ -45,6 +45,7 @@ typedef struct wayland_mode
 	bool preferred;
 	bool has_timings;
 	wl_timings timings;
+	std::string name;
 } wayland_mode;
 
 typedef struct wayland_head
@@ -71,6 +72,7 @@ class wayland_timing : public custom_video
 		bool add_mode(modeline *mode);
 		bool delete_mode(modeline *mode);
 		bool update_mode(modeline *mode);
+		bool process_modelist(std::vector<modeline *>);
 
 		bool get_timing(modeline *mode);
 		bool set_timing(modeline *mode);
@@ -102,10 +104,16 @@ class wayland_timing : public custom_video
 
 		size_t m_video_modes_position = 0;
 
+		// SR- modes created by this instance, removed once no longer used
+		std::vector<wl_timings> m_created;
+
 		bool sync();
 		wayland_head *find_head();
 		wayland_mode *find_mode(modeline *mode);
 		bool apply(modeline *mode, wayland_mode *existing);
+		wayland_mode *find_mode(const wl_timings *t, bool sr_only);
+		bool remove_mode(wayland_mode *mode);
+		void collect_created();
 };
 
 #endif
