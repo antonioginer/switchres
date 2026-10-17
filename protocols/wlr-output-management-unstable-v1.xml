@@ -687,10 +687,11 @@
         the head, like a modeline. This allows modes which are not advertised
         by the display, for instance for CRT monitors.
 
-        Timings must satisfy hdisplay &lt;= hsync_start &lt;= hsync_end &lt;= htotal
-        and vdisplay &lt;= vsync_start &lt;= vsync_end &lt;= vtotal, with non-zero
-        clock, hdisplay and vdisplay, otherwise the invalid_custom_timings
-        protocol error is raised. The compositor may still reject timings that
+        Horizontal values must not decrease from hdisplay to hsync_start,
+        hsync_end and htotal, likewise for vertical values from vdisplay to
+        vsync_start, vsync_end and vtotal, and clock, hdisplay and vdisplay
+        must be non-zero, otherwise the invalid_custom_timings protocol error
+        is raised. The compositor may still reject timings that
         the hardware cannot drive by sending the failed event on the
         configuration.
 
