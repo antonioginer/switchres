@@ -13,9 +13,11 @@
  **************************************************************/
 
 // Wayland compositors own the display: modes are set by asking the
-// compositor through the wlr-output-management protocol. Version 5 of the
-// protocol carries full timings (modelines), older versions only allow
-// width x height @ refresh, leaving the timings to the compositor.
+// compositor, through wlr-output-management (wlroots compositors) or
+// kde-output-management (KWin). Version 5 of wlr-output-management and
+// version 22 of kde-output-management carry full timings (modelines). Older
+// versions only allow width x height @ refresh, leaving the timings to the
+// compositor, so only advertised modes are used then.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,12 +25,19 @@
 #include <poll.h>
 #include <wayland-client.h>
 #include "wlr-output-management-unstable-v1-client-protocol.h"
+#include "kde-output-device-v2-client-protocol.h"
+#include "kde-output-management-v2-client-protocol.h"
 
 #include "custom_video_wayland.h"
 #include "log.h"
 
 #define WAYLAND_TIMINGS_VERSION 5
 #define WAYLAND_MAX_VERSION 5
+
+// kde-output-management: add_cvt, and the cvt event on modes
+#define KDE_TIMINGS_VERSION 22
+#define KDE_DEVICE_TIMINGS_VERSION 24
+#define KDE_DEVICE_MAX_VERSION 24
 
 // DRM_MODE_FLAG_* values, mirrored by zwlr_output_mode_v1.timing_flags
 #define WL_FLAG_PHSYNC    0x01
@@ -238,6 +247,39 @@ static const wl_registry_listener registry_listener =
 	registry_global_remove,
 };
 
+// kde-output-management: generic dispatchers, by event name, so that new
+// protocol versions don't need new listeners
+
+static int kde_registry_dispatch(const void *, void *, uint32_t, const wl_message *msg, wl_argument *args)
+{
+	if (strcmp(msg->name, "output") == 0)
+		s_instance->kde_on_device((kde_output_device_v2 *)args[0].o);
+	return 0;
+}
+
+static int kde_device_dispatch(const void *, void *target, uint32_t, const wl_message *msg, wl_argument *args)
+{
+	s_instance->kde_device_event((wayland_head *)wl_proxy_get_user_data((wl_proxy *)target), msg->name, args);
+	return 0;
+}
+
+static int kde_mode_dispatch(const void *, void *target, uint32_t, const wl_message *msg, wl_argument *args)
+{
+	s_instance->kde_mode_event((wayland_mode *)wl_proxy_get_user_data((wl_proxy *)target), msg->name, args);
+	return 0;
+}
+
+static int kde_config_dispatch(const void *, void *, uint32_t, const wl_message *msg, wl_argument *args)
+{
+	if (strcmp(msg->name, "applied") == 0)
+		s_instance->on_config_result(CONFIG_SUCCEEDED);
+	else if (strcmp(msg->name, "failed") == 0)
+		s_instance->on_config_result(CONFIG_FAILED);
+	else if (strcmp(msg->name, "failure_reason") == 0)
+		log_error("Wayland: (kde) compositor failure reason: %s\n", args[0].s);
+	return 0;
+}
+
 //============================================================
 //  Helpers
 //============================================================
@@ -272,6 +314,29 @@ static bool is_sr_mode(const wayland_mode *m)
 	return m->name.compare(0, 3, "SR-") == 0;
 }
 
+// Our own modes: named SR- (wlr), or custom modes we created (KDE has no names)
+bool wayland_timing::owned(const wayland_mode *m)
+{
+	if (m_proto == PROTO_WLR)
+		return is_sr_mode(m);
+
+	if (!m->custom || !m->has_timings)
+		return false;
+	for (auto &c : m_created)
+		if (same_timings(&c, &m->timings))
+			return true;
+	return false;
+}
+
+void wayland_timing::destroy_mode(wayland_mode *mode)
+{
+	if (mode->obj)
+		zwlr_output_mode_v1_destroy(mode->obj);
+	if (mode->kobj)
+		wl_proxy_destroy((wl_proxy *)mode->kobj);
+	delete mode;
+}
+
 //============================================================
 //  wayland_timing::wayland_timing
 //============================================================
@@ -292,17 +357,19 @@ wayland_timing::~wayland_timing()
 	for (auto head : m_heads)
 	{
 		for (auto mode : head->modes)
-		{
-			zwlr_output_mode_v1_destroy(mode->obj);
-			delete mode;
-		}
-		zwlr_output_head_v1_destroy(head->obj);
+			destroy_mode(mode);
+		if (head->obj)
+			zwlr_output_head_v1_destroy(head->obj);
+		if (head->kobj)
+			wl_proxy_destroy((wl_proxy *)head->kobj);
 		delete head;
 	}
 	m_heads.clear();
 
 	if (m_manager)
 		zwlr_output_manager_v1_destroy(m_manager);
+	if (m_kde_manager)
+		kde_output_management_v2_destroy(m_kde_manager);
 	if (m_registry)
 		wl_registry_destroy(m_registry);
 	if (m_display)
@@ -338,16 +405,37 @@ bool wayland_timing::init()
 	wl_registry_add_listener(m_registry, &registry_listener, this);
 	wl_display_roundtrip(m_display);
 
-	if (m_manager == nullptr)
+	// Prefer the protocol which carries timings
+	if (m_manager != nullptr && m_manager_version >= WAYLAND_TIMINGS_VERSION)
+		m_proto = PROTO_WLR;
+	else if (m_kde_manager != nullptr && m_kde_version >= KDE_TIMINGS_VERSION && m_kde_device_version >= KDE_DEVICE_TIMINGS_VERSION)
+		m_proto = PROTO_KDE;
+	else if (m_manager != nullptr)
+		m_proto = PROTO_WLR;
+	else if (m_kde_manager != nullptr)
+		m_proto = PROTO_KDE;
+	else
 	{
-		log_error("Wayland: <%d> (init) [ERROR] compositor doesn't support wlr-output-management\n", m_id);
+		log_error("Wayland: <%d> (init) [ERROR] compositor supports neither wlr-output-management nor kde-output-management\n", m_id);
 		return false;
 	}
+	m_custom_timings = (m_proto == PROTO_WLR && m_manager_version >= WAYLAND_TIMINGS_VERSION) ||
+		(m_proto == PROTO_KDE && m_kde_version >= KDE_TIMINGS_VERSION && m_kde_device_version >= KDE_DEVICE_TIMINGS_VERSION);
 
 	// Wait for the initial head and mode description
-	while (!m_done)
-		if (wl_display_dispatch(m_display) < 0)
-			return false;
+	if (m_proto == PROTO_WLR)
+	{
+		while (!m_done)
+			if (wl_display_dispatch(m_display) < 0)
+				return false;
+	}
+	else
+	{
+		// Devices, then their modes, then the modes' properties
+		for (int i = 0; i < 3; i++)
+			if (wl_display_roundtrip(m_display) < 0)
+				return false;
+	}
 
 	if (strcmp(m_device_name, "auto") && strcmp(m_device_name, ""))
 		m_head_name = m_device_name;
@@ -359,8 +447,10 @@ bool wayland_timing::init()
 		return false;
 	}
 
-	log_info("Wayland: <%d> (init) output %s, protocol version %d, %s\n", m_id, m_head->name.c_str(), m_manager_version,
-		m_manager_version >= WAYLAND_TIMINGS_VERSION ? "custom timings supported" : "custom timings not supported, only advertised modes can be used");
+	log_info("Wayland: <%d> (init) output %s, %s version %d, %s\n", m_id, m_head->name.c_str(),
+		m_proto == PROTO_WLR ? "wlr-output-management" : "kde-output-management",
+		m_proto == PROTO_WLR ? m_manager_version : m_kde_version,
+		m_custom_timings ? "custom timings supported" : "custom timings not supported, only advertised modes can be used");
 
 	return true;
 }
@@ -377,6 +467,78 @@ void wayland_timing::on_global(wl_registry *registry, uint32_t name, const char 
 		m_manager = (zwlr_output_manager_v1 *)wl_registry_bind(registry, name, &zwlr_output_manager_v1_interface, m_manager_version);
 		zwlr_output_manager_v1_add_listener(m_manager, &manager_listener, this);
 	}
+	else if (strcmp(interface, kde_output_management_v2_interface.name) == 0)
+	{
+		m_kde_version = version < KDE_TIMINGS_VERSION ? version : KDE_TIMINGS_VERSION;
+		m_kde_manager = (kde_output_management_v2 *)wl_registry_bind(registry, name, &kde_output_management_v2_interface, m_kde_version);
+	}
+	// KWin 6 announces outputs through a registry, older versions as globals
+	else if (strcmp(interface, kde_output_device_registry_v2_interface.name) == 0)
+	{
+		m_kde_device_version = version < KDE_DEVICE_MAX_VERSION ? version : KDE_DEVICE_MAX_VERSION;
+		wl_proxy *r = (wl_proxy *)wl_registry_bind(registry, name, &kde_output_device_registry_v2_interface, m_kde_device_version);
+		wl_proxy_add_dispatcher(r, kde_registry_dispatch, nullptr, this);
+	}
+	else if (strcmp(interface, kde_output_device_v2_interface.name) == 0)
+	{
+		uint32_t v = version < KDE_DEVICE_MAX_VERSION ? version : KDE_DEVICE_MAX_VERSION;
+		if (m_kde_device_version == 0 || v < m_kde_device_version)
+			m_kde_device_version = v;
+		kde_on_device((kde_output_device_v2 *)wl_registry_bind(registry, name, &kde_output_device_v2_interface, v));
+	}
+}
+
+void wayland_timing::kde_on_device(kde_output_device_v2 *obj)
+{
+	wayland_head *head = new wayland_head();
+	head->kobj = obj;
+	head->scale = 1.0;
+	m_heads.push_back(head);
+	wl_proxy_add_dispatcher((wl_proxy *)obj, kde_device_dispatch, nullptr, head);
+}
+
+void wayland_timing::kde_device_event(wayland_head *head, const char *event, wl_argument *args)
+{
+	if (strcmp(event, "name") == 0)
+		head->name = args[0].s;
+	else if (strcmp(event, "enabled") == 0)
+		head->enabled = args[0].i;
+	else if (strcmp(event, "mode") == 0)
+	{
+		wayland_mode *mode = new wayland_mode();
+		mode->kobj = (kde_output_device_mode_v2 *)args[0].o;
+		mode->head = head;
+		head->modes.push_back(mode);
+		wl_proxy_add_dispatcher((wl_proxy *)mode->kobj, kde_mode_dispatch, nullptr, mode);
+	}
+	else if (strcmp(event, "current_mode") == 0 && args[0].o != nullptr)
+		head->current_mode = (wayland_mode *)wl_proxy_get_user_data((wl_proxy *)args[0].o);
+	else if (strcmp(event, "removed") == 0)
+		on_head_finished(head);
+}
+
+void wayland_timing::kde_mode_event(wayland_mode *mode, const char *event, wl_argument *args)
+{
+	if (strcmp(event, "size") == 0)
+	{
+		mode->width = args[0].i;
+		mode->height = args[1].i;
+	}
+	else if (strcmp(event, "refresh") == 0)
+		mode->refresh = args[0].i;
+	else if (strcmp(event, "preferred") == 0)
+		mode->preferred = true;
+	else if (strcmp(event, "flags") == 0)
+		mode->custom = args[0].u & KDE_OUTPUT_DEVICE_MODE_V2_FLAGS_CUSTOM;
+	else if (strcmp(event, "cvt") == 0)
+	{
+		// dot_clock, h display/sync start/sync end/total/skew, v display/sync start/sync end/total/scan, flags
+		mode->has_timings = true;
+		mode->timings = { args[0].u, args[1].u, args[2].u, args[3].u, args[4].u,
+			args[6].u, args[7].u, args[8].u, args[9].u, args[11].u };
+	}
+	else if (strcmp(event, "removed") == 0)
+		on_mode_finished(mode);
 }
 
 void wayland_timing::on_head(zwlr_output_head_v1 *obj)
@@ -391,11 +553,11 @@ void wayland_timing::on_head(zwlr_output_head_v1 *obj)
 void wayland_timing::on_head_finished(wayland_head *head)
 {
 	for (auto mode : head->modes)
-	{
-		zwlr_output_mode_v1_destroy(mode->obj);
-		delete mode;
-	}
-	zwlr_output_head_v1_destroy(head->obj);
+		destroy_mode(mode);
+	if (head->obj)
+		zwlr_output_head_v1_destroy(head->obj);
+	if (head->kobj)
+		wl_proxy_destroy((wl_proxy *)head->kobj);
 
 	for (auto it = m_heads.begin(); it != m_heads.end(); ++it)
 		if (*it == head)
@@ -432,8 +594,7 @@ void wayland_timing::on_mode_finished(wayland_mode *mode)
 		}
 	if (head->current_mode == mode)
 		head->current_mode = nullptr;
-	zwlr_output_mode_v1_destroy(mode->obj);
-	delete mode;
+	destroy_mode(mode);
 }
 
 void wayland_timing::on_done(uint32_t serial)
@@ -507,11 +668,14 @@ wayland_mode *wayland_timing::find_mode(modeline *mode)
 	if (m_head == nullptr)
 		return nullptr;
 
-	if (m_manager_version >= WAYLAND_TIMINGS_VERSION)
+	if (m_custom_timings)
 	{
 		wl_timings t;
 		modeline_to_timings(mode, &t);
-		return find_mode(&t, false);
+		wayland_mode *m = find_mode(&t, false);
+		if (m != nullptr || mode->pclock != 0)
+			return m;
+		// System mode reported without timings (KDE native modes may have none)
 	}
 
 	// No timings: only modes reported by get_timing can be matched, a
@@ -521,7 +685,7 @@ wayland_mode *wayland_timing::find_mode(modeline *mode)
 		return nullptr;
 
 	for (auto m : m_head->modes)
-		if (m->width == mode->width && m->height == mode->height && (m->refresh + 500) / 1000 == mode->refresh)
+		if (!m->has_timings && m->width == mode->width && m->height == mode->height && (m->refresh + 500) / 1000 == mode->refresh)
 			return m;
 
 	return nullptr;
@@ -535,9 +699,9 @@ wayland_mode *wayland_timing::find_mode(const wl_timings *t, bool sr_only)
 	// Prefer our own modes when several share the same timings
 	wayland_mode *found = nullptr;
 	for (auto m : m_head->modes)
-		if (m->has_timings && same_timings(&m->timings, t) && (!sr_only || is_sr_mode(m)))
+		if (m->has_timings && same_timings(&m->timings, t) && (!sr_only || owned(m)))
 		{
-			if (is_sr_mode(m))
+			if (owned(m))
 				return m;
 			if (found == nullptr)
 				found = m;
@@ -558,12 +722,20 @@ bool wayland_timing::remove_mode(wayland_mode *mode)
 		return false;
 	}
 
-	log_verbose("Wayland: <%d> (remove_mode) removing %s\n", m_id, mode->name.c_str());
-	std::string name = mode->name;
-	zwlr_output_head_v1_remove_custom_mode(m_head->obj, mode->obj);
+	char label[64];
+	snprintf(label, sizeof(label), "%s %dx%d@%.3f", mode->name.c_str(), mode->width, mode->height, mode->refresh / 1000.0);
+	std::string name = label;
+	log_verbose("Wayland: <%d> (remove_mode) removing %s\n", m_id, name.c_str());
 
-	// The mode object is finished by the compositor on success
-	if (wl_display_roundtrip(m_display) < 0)
+	if (m_proto == PROTO_WLR)
+	{
+		zwlr_output_head_v1_remove_custom_mode(m_head->obj, mode->obj);
+
+		// The mode object is finished by the compositor on success
+		if (wl_display_roundtrip(m_display) < 0)
+			return false;
+	}
+	else if (!kde_set_custom_modes(nullptr, mode))
 		return false;
 
 	for (auto m : m_head->modes)
@@ -600,6 +772,99 @@ void wayland_timing::collect_created()
 //============================================================
 
 bool wayland_timing::apply(modeline *mode, wayland_mode *existing)
+{
+	return m_proto == PROTO_KDE ? apply_kde(mode, existing) : apply_wlr(mode, existing);
+}
+
+//============================================================
+//  wayland_timing::kde_commit
+//============================================================
+
+bool wayland_timing::kde_commit(kde_output_configuration_v2 *config)
+{
+	wl_proxy_add_dispatcher((wl_proxy *)config, kde_config_dispatch, nullptr, this);
+	m_config_result = CONFIG_PENDING;
+	kde_output_configuration_v2_apply(config);
+
+	while (m_config_result == CONFIG_PENDING)
+		if (wl_display_dispatch(m_display) < 0)
+			break;
+
+	kde_output_configuration_v2_destroy(config);
+
+	// Pick up the new modes and current mode
+	return wl_display_roundtrip(m_display) >= 0 && m_config_result == CONFIG_SUCCEEDED;
+}
+
+//============================================================
+//  wayland_timing::kde_set_custom_modes
+//============================================================
+
+bool wayland_timing::kde_set_custom_modes(const wl_timings *add, wayland_mode *exclude)
+{
+	// The list replaces all custom modes of the output: keep the user's ones.
+	// When adding a mode, our own unused modes are dropped at the same time:
+	// KWin regenerates all modes on each list, which must not happen right
+	// after a mode switch, as it may cancel the switch
+	kde_mode_list_v2 *list = kde_output_management_v2_create_mode_list(m_kde_manager);
+	for (auto m : m_head->modes)
+	{
+		if (!m->custom || m == exclude)
+			continue;
+		if (add != nullptr && owned(m) && m != m_head->current_mode)
+			continue;
+		if (!m->has_timings)
+		{
+			log_error("Wayland: <%d> (kde) [ERROR] custom mode %dx%d has no timings, can't keep it\n", m_id, m->width, m->height);
+			kde_mode_list_v2_destroy(list);
+			return false;
+		}
+		const wl_timings *t = &m->timings;
+		kde_mode_list_v2_add_cvt(list, t->clock, t->hdisplay, t->hsync_start, t->hsync_end, t->htotal, 0,
+			t->vdisplay, t->vsync_start, t->vsync_end, t->vtotal, 0, t->flags);
+	}
+	if (add != nullptr)
+		kde_mode_list_v2_add_cvt(list, add->clock, add->hdisplay, add->hsync_start, add->hsync_end, add->htotal, 0,
+			add->vdisplay, add->vsync_start, add->vsync_end, add->vtotal, 0, add->flags);
+
+	kde_output_configuration_v2 *config = kde_output_management_v2_create_configuration(m_kde_manager);
+	kde_output_configuration_v2_set_custom_modes(config, m_head->kobj, list);
+	bool ok = kde_commit(config);
+	kde_mode_list_v2_destroy(list);
+	return ok;
+}
+
+//============================================================
+//  wayland_timing::apply_kde
+//============================================================
+
+bool wayland_timing::apply_kde(modeline *mode, wayland_mode *existing)
+{
+	if (existing == nullptr)
+	{
+		wl_timings t;
+		modeline_to_timings(mode, &t);
+		if (!kde_set_custom_modes(&t, nullptr))
+			return false;
+
+		existing = find_mode(&t, false);
+		if (existing == nullptr)
+		{
+			log_error("Wayland: <%d> (kde) [ERROR] the compositor didn't add the mode\n", m_id);
+			return false;
+		}
+	}
+
+	kde_output_configuration_v2 *config = kde_output_management_v2_create_configuration(m_kde_manager);
+	kde_output_configuration_v2_mode(config, m_head->kobj, existing->kobj);
+	return kde_commit(config);
+}
+
+//============================================================
+//  wayland_timing::apply_wlr
+//============================================================
+
+bool wayland_timing::apply_wlr(modeline *mode, wayland_mode *existing)
 {
 	for (int attempt = 0; attempt < 3; attempt++)
 	{
@@ -682,7 +947,7 @@ bool wayland_timing::delete_mode(modeline *mode)
 	if (mode == nullptr)
 		return false;
 
-	if (m_manager_version < WAYLAND_TIMINGS_VERSION || !sync())
+	if (!m_custom_timings || !sync())
 		return true;
 
 	wl_timings t;
@@ -771,7 +1036,7 @@ bool wayland_timing::set_timing(modeline *mode)
 	// Without timings, the compositor would pick its own timings for the size
 	// and refresh, possibly out of range for the monitor: only advertised modes
 	// are safe
-	if (existing == nullptr && m_manager_version < WAYLAND_TIMINGS_VERSION)
+	if (existing == nullptr && !m_custom_timings)
 	{
 		log_error("Wayland: <%d> (set_timing) [ERROR] the compositor doesn't support custom timings, can't set %dx%d%s %.3fHz\n",
 			m_id, mode->hactive, mode->vactive, mode->interlace ? "i" : "", mode->vfreq);
@@ -787,20 +1052,30 @@ bool wayland_timing::set_timing(modeline *mode)
 		return false;
 	}
 
-	if (m_manager_version >= WAYLAND_TIMINGS_VERSION)
+	if (m_custom_timings && existing == nullptr)
 	{
 		wl_timings t;
 		modeline_to_timings(mode, &t);
 
-		// Keep track of the SR- mode we just created
-		wayland_mode *m = find_mode(&t, true);
+		// Keep track of the mode we just created
+		wayland_mode *m = find_mode(&t, false);
 		bool known = false;
 		for (auto &c : m_created)
 			known |= same_timings(&c, &t);
-		if (m != nullptr && !known)
+		if (m != nullptr && !known && (is_sr_mode(m) || m->custom))
 			m_created.push_back(t);
+	}
 
+	if (m_custom_timings && m_proto == PROTO_WLR)
 		collect_created();
+	else if (m_custom_timings)
+	{
+		// KDE: unused modes were dropped along with the new one, forget them
+		for (auto it = m_created.begin(); it != m_created.end(); )
+			if (find_mode(&*it, true) == nullptr)
+				it = m_created.erase(it);
+			else
+				++it;
 	}
 
 	return true;
