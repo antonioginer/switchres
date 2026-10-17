@@ -364,6 +364,28 @@
       </description>
       <arg name="state" type="uint" enum="adaptive_sync_state"/>
     </event>
+
+    <!-- Version 5 additions -->
+
+    <enum name="error" since="5">
+      <entry name="invalid_mode" value="1" summary="mode doesn't belong to head"/>
+      <entry name="not_custom" value="2"
+        summary="mode wasn't created with set_custom_timings"/>
+    </enum>
+
+    <request name="remove_custom_mode" since="5">
+      <description summary="remove a custom mode">
+        This request removes a mode created with
+        zwlr_output_configuration_head_v1.set_custom_timings. Removing any
+        other mode raises the not_custom protocol error.
+
+        A mode in use by the head can't be removed: the request is then
+        ignored. Otherwise the compositor sends the finished event on every
+        object of the mode, followed by a done event on the manager. As the
+        serial changes, pending configurations are cancelled.
+      </description>
+      <arg name="mode" type="object" interface="zwlr_output_mode_v1"/>
+    </request>
   </interface>
 
   <interface name="zwlr_output_mode_v1" version="5">
@@ -437,6 +459,15 @@
       <entry name="pcsync" value="0x80" summary="positive composite sync"/>
       <entry name="ncsync" value="0x100" summary="negative composite sync"/>
     </enum>
+
+    <event name="name" since="5">
+      <description summary="mode name">
+        This event describes the name of the mode, as known by the display
+        hardware or given with set_custom_timings. It is only sent if the head
+        exposes hardware timings, along with the timings event.
+      </description>
+      <arg name="name" type="string" summary="mode name"/>
+    </event>
 
     <event name="timings" since="5">
       <description summary="detailed mode timings">
@@ -664,8 +695,9 @@
         configuration.
 
         Once applied, the compositor advertises the mode as a regular
-        zwlr_output_mode_v1 object with matching timings. The compositor may
-        remove such a mode once it is no longer in use.
+        zwlr_output_mode_v1 object with matching timings and name. The mode
+        stays available until it is removed with
+        zwlr_output_head_v1.remove_custom_mode.
 
         It is a protocol error to combine this request with set_mode or
         set_custom_mode.
@@ -680,6 +712,8 @@
       <arg name="vsync_end" type="uint" summary="vertical sync end"/>
       <arg name="vtotal" type="uint" summary="vertical total"/>
       <arg name="flags" type="uint" enum="zwlr_output_mode_v1.timing_flags"/>
+      <arg name="name" type="string"
+        summary="mode name, truncated by the compositor if too long"/>
     </request>
   </interface>
 </protocol>
