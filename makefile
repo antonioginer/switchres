@@ -74,11 +74,12 @@ ifeq ($(HAS_VALID_WAYLAND),1)
 else
     $(info Wayland support enabled)
     WAYLAND_SCANNER := $(shell $(PKG_CONFIG) --variable=wayland_scanner wayland-scanner)
-    WAYLAND_PROTOCOL = wlr-output-management-unstable-v1
+    WAYLAND_PROTOCOLS = wlr-output-management-unstable-v1 kde-output-device-v2 kde-output-management-v2
     CPPFLAGS += -DSR_WITH_WAYLAND
     EXTRA_LIBS += wayland-client
     SRC += custom_video_wayland.cpp
-    PROTOCOL_OBJS = $(WAYLAND_PROTOCOL)-protocol.o
+    PROTOCOL_OBJS = $(WAYLAND_PROTOCOLS:=-protocol.o)
+    PROTOCOL_HEADERS = $(WAYLAND_PROTOCOLS:=-client-protocol.h)
 endif
 
 # SDL2 misses a test for drm as drm.h is required
@@ -140,16 +141,17 @@ OBJS = $(SRC:.cpp=.o) $(PROTOCOL_OBJS)
 %.o : %.cpp
 	$(FINAL_CXX) -c $(CPPFLAGS) $< -o $@
 
-$(WAYLAND_PROTOCOL)-client-protocol.h: protocols/$(WAYLAND_PROTOCOL).xml
+%-client-protocol.h: protocols/%.xml
 	$(WAYLAND_SCANNER) client-header $< $@
 
-$(WAYLAND_PROTOCOL)-protocol.c: protocols/$(WAYLAND_PROTOCOL).xml
+%-protocol.c: protocols/%.xml
 	$(WAYLAND_SCANNER) private-code $< $@
 
-$(WAYLAND_PROTOCOL)-protocol.o: $(WAYLAND_PROTOCOL)-protocol.c
+%-protocol.o: %-protocol.c
 	$(CROSS_COMPILE)$(CC) -c -fPIC $(shell $(PKG_CONFIG) --cflags wayland-client) $< -o $@
 
-custom_video_wayland.o: $(WAYLAND_PROTOCOL)-client-protocol.h
+custom_video_wayland.o: $(PROTOCOL_HEADERS) custom_video_wayland.h
+custom_video.o: custom_video_wayland.h
 
 all: $(OBJS) $(MAIN).cpp $(TARGET_LIB) prepare_pkg_config
 	@echo $(OSFLAG)
