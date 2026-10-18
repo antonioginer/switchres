@@ -134,6 +134,9 @@ Libs: -L$${libdir} -ldl -lswitchres
 endef
 
 
+# Headers of the C++ API (switchres_manager), installed along with the C wrapper's
+CXX_API_HEADERS = switchres.h monitor.h modeline.h display.h edid.h custom_video.h
+
 .DEFAULT_GOAL := all
 
 OBJS = $(SRC:.cpp=.o) $(PROTOCOL_OBJS)
@@ -180,7 +183,8 @@ install:
 	$(INSTALL) -Dm644 $(TARGET_LIB).$(DYNAMIC_LIB_EXT) $(LIBDIR)/$(TARGET_LIB).$(DYNAMIC_LIB_EXT)
 	$(INSTALL) -Dm644 switchres_defines.h $(INCDIR)/switchres/switchres_defines.h
 	$(INSTALL) -Dm644 switchres_wrapper.h $(INCDIR)/switchres/switchres_wrapper.h
-	$(INSTALL) -Dm644 switchres.h $(INCDIR)/switchres/switchres.h
+	# switchres.h and the headers it needs, for the C++ API
+	for h in $(CXX_API_HEADERS); do $(INSTALL) -Dm644 $$h $(INCDIR)/switchres/$$h || exit 1; done
 	$(INSTALL) -Dm644 switchres.pc $(PKGDIR)/switchres.pc
 ifneq ($(SO_NAME),)
 	$(LN) -s -f $(REAL_SO_NAME) $(LIBDIR)/$(SO_NAME)
@@ -190,6 +194,7 @@ endif
 uninstall:
 	$(REMOVE) $(LIBDIR)/$(TARGET_LIB).*
 	$(REMOVE) $(PKGDIR)/switchres.pc
+	$(REMOVE) $(addprefix $(INCDIR)/switchres/,$(CXX_API_HEADERS) switchres_defines.h switchres_wrapper.h)
 
 # Tests
 TESTS = tests/test_liblink tests/test_dlopen tests/test_restore_modes
