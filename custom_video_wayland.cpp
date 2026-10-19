@@ -636,13 +636,23 @@ bool wayland_timing::sync()
 
 wayland_head *wayland_timing::find_head()
 {
-	// Explicit output: connector name or index
+	// Explicit output: connector name, or position among the enabled outputs
+	// ("screen[0-9]" or a number, as with the other backends)
 	if (!m_head_name.empty())
 	{
+		const char *pos = m_head_name.c_str();
+		if (!strncmp(pos, "screen", 6) && pos[6] != 0)
+			pos += 6;
+
 		char *end;
-		long index = strtol(m_head_name.c_str(), &end, 10);
+		long index = strtol(pos, &end, 10);
 		if (*end == 0)
-			return (index >= 0 && index < (long)m_heads.size()) ? m_heads[index] : nullptr;
+		{
+			for (auto head : m_heads)
+				if (head->enabled && index-- == 0)
+					return head;
+			return nullptr;
+		}
 
 		for (auto head : m_heads)
 			if (head->name == m_head_name)
