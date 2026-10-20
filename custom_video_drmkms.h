@@ -22,6 +22,9 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include "custom_video.h"
+#ifdef SR_WITH_DRM_LEASE
+#include "drm_lease.h"
+#endif
 
 class drmkms_timing : public custom_video
 {
@@ -73,6 +76,9 @@ class drmkms_timing : public custom_video
 		void *mp_drm_handle = NULL;
 		unsigned int m_dumb_handle = 0;
 		unsigned int m_framebuffer_id = 0;
+#ifdef SR_WITH_DRM_LEASE
+		drm_lease *mp_lease = nullptr;
+#endif
 
 		__typeof__(drmGetVersion) *p_drmGetVersion;
 		__typeof__(drmFreeVersion) *p_drmFreeVersion;

@@ -13,6 +13,7 @@
  **************************************************************/
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <stddef.h>
 #include <cstdint>
 #include <dlfcn.h>
@@ -310,7 +311,10 @@ drmkms_timing::~drmkms_timing()
 			log_verbose("DRM/KMS: <%d> (%s) (close) Need master to restore desktop CRTC\n", m_id, __FUNCTION__);
 		else
 		{
-			if (drmModeSetCrtc(m_drm_fd, mp_crtc_desktop->crtc_id, mp_crtc_desktop->buffer_id, mp_crtc_desktop->x, mp_crtc_desktop->y, &m_desktop_output, 1, mp_crtc_desktop->mode_valid ? &mp_crtc_desktop->mode : nullptr))
+			// A leased CRTC can initially be disabled.
+			if (drmModeSetCrtc(fd, mp_crtc_desktop->crtc_id, mp_crtc_desktop->buffer_id, mp_crtc_desktop->x, mp_crtc_desktop->y,
+				mp_crtc_desktop->mode_valid ? &m_desktop_output : nullptr, mp_crtc_desktop->mode_valid ? 1 : 0,
+				mp_crtc_desktop->mode_valid ? &mp_crtc_desktop->mode : nullptr))
 				log_error("DRM/KMS: <%d> (close) [ERROR] cannot restore desktop CRTC\n", m_id);
 			else
 			{
@@ -337,6 +341,11 @@ drmkms_timing::~drmkms_timing()
 	if (mp_drm_handle)
 		dlclose(mp_drm_handle);
 
+#ifdef SR_WITH_DRM_LEASE
+	if (mp_lease)
+		delete mp_lease;
+	else
+#endif
 	if (m_drm_fd > 0)
 	{
 		if (!--s_shared_count[m_card_id])
@@ -563,6 +572,26 @@ bool drmkms_timing::init()
 	else if (strlen(m_device_name) == 1 && m_device_name[0] >= '0' && m_device_name[0] <= '9')
 		screen_pos = m_device_name[0] - '0';
 
+	int lease_fd = -1;
+	struct stat lease_st = {};
+
+#ifdef SR_WITH_DRM_LEASE
+	// Under a Wayland compositor, which is the DRM master, lease the connector
+	if (getenv("WAYLAND_DISPLAY") != nullptr)
+	{
+		mp_lease = new drm_lease;
+		// Connector names of the compositor (e.g. DP-1) differ from ours (e.g. DisplayPort1)
+		lease_fd = mp_lease->acquire(strchr(m_device_name, '-') ? m_device_name : "auto");
+		if (lease_fd < 0 || fstat(lease_fd, &lease_st) != 0)
+		{
+			log_error("DRM/KMS: <%d> (init) [ERROR] no DRM lease from the Wayland compositor\n", m_id);
+			delete mp_lease;
+			mp_lease = nullptr;
+			return false;
+		}
+	}
+#endif
+
 	// Get an array of drm devices to check
 	drmDevicePtr devices[MAX_DRM_DEVICES];
 	int num_devices = drmGetDevices2(0, NULL, 0);
@@ -589,11 +618,22 @@ bool drmkms_timing::init()
 			drm_name = devices[num]->nodes[DRM_NODE_PRIMARY];
 		else continue;
 
-		m_drm_fd = open(drm_name, O_RDWR | O_CLOEXEC);
-		if (m_drm_fd < 0)
+		if (lease_fd >= 0)
 		{
-			log_error("DRM/KMS: <%d> (init) [ERROR] cannot open device %s: %s\n", m_id, drm_name, strerror(errno));
-			continue;
+			// The lease fd only shows the leased objects of its device
+			struct stat st;
+			if (stat(drm_name, &st) != 0 || st.st_rdev != lease_st.st_rdev)
+				continue;
+			m_drm_fd = lease_fd;
+		}
+		else
+		{
+			m_drm_fd = open(drm_name, O_RDWR | O_CLOEXEC);
+			if (m_drm_fd < 0)
+			{
+				log_error("DRM/KMS: <%d> (init) [ERROR] cannot open device %s: %s\n", m_id, drm_name, strerror(errno));
+				continue;
+			}
 		}
 
 		drmVersion *version = drmGetVersion(m_drm_fd);
@@ -633,7 +673,7 @@ bool drmkms_timing::init()
 			// detect desktop connector
 			if (!m_desktop_output && p_connector->connection == DRM_MODE_CONNECTED)
 			{
-				if (!strcmp(m_device_name, "auto") || !strcmp(m_device_name, connector_name) || output_position == screen_pos)
+				if ((lease_fd >= 0 && strchr(m_device_name, '-')) || !strcmp(m_device_name, "auto") || !strcmp(m_device_name, connector_name) || output_position == screen_pos)
 				{
 					// In a multihead setup, skip already used connectors
 					if (connector_already_used(p_connector->connector_id))
@@ -647,6 +687,24 @@ bool drmkms_timing::init()
 					log_verbose("DRM/KMS: <%d> (init) card %d connector %d id %d name %s selected as primary output\n", m_id, num, i, m_desktop_output, connector_name);
 
 					drmModeEncoder *p_encoder = drmModeGetEncoder(m_drm_fd, p_connector->encoder_id);
+
+					// The compositor disables a connector it leases: use the leased CRTC, but
+					// with its index on the whole device, which vblank requests refer to
+					if (!p_encoder && lease_fd >= 0 && p_res->count_crtcs > 0)
+					{
+						mp_crtc_desktop = drmModeGetCrtc(m_drm_fd, p_res->crtcs[0]);
+						int device_fd = open(drm_name, O_RDWR | O_CLOEXEC);
+						drmModeRes *p_device_res = device_fd >= 0 ? drmModeGetResources(device_fd) : nullptr;
+						for (int e = 0; p_device_res && mp_crtc_desktop && e < p_device_res->count_crtcs; e++)
+							if (p_device_res->crtcs[e] == mp_crtc_desktop->crtc_id)
+								m_crtc_idx = e;
+						if (p_device_res)
+							drmModeFreeResources(p_device_res);
+						if (device_fd >= 0)
+							close(device_fd);
+						if (mp_crtc_desktop)
+							log_verbose("DRM/KMS: <%d> (init) leased crtc %d crtc_idx %d\n", m_id, mp_crtc_desktop->crtc_id, m_crtc_idx);
+					}
 
 					if (p_encoder)
 					{
@@ -675,6 +733,9 @@ bool drmkms_timing::init()
 			drmModeFreeConnector(p_connector);
 		}
 		drmModeFreeResources(p_res);
+		// The compositor owns master. Never share or replace a lease fd.
+		if (lease_fd >= 0)
+			break;
 		if (!m_desktop_output)
 			close(m_drm_fd);
 		else
@@ -733,6 +794,13 @@ bool drmkms_timing::init()
 		return false;
 	}
 
+	if (lease_fd >= 0)
+	{
+		can_drop_master = false;
+		m_caps |= CUSTOM_VIDEO_CAPS_ADD;
+		return true;
+	}
+
 	// Check if we have a libdrm hook
 	if (drmModeGetConnectorCurrent(-1, 0) != NULL)
 	{
@@ -772,6 +840,12 @@ bool drmkms_timing::init()
 
 int drmkms_timing::get_master_fd()
 {
+#ifdef SR_WITH_DRM_LEASE
+	if (mp_lease)
+	{
+		return m_drm_fd;
+	}
+#endif
 	const size_t path_length = 20;
 	char procpath[path_length];
 	char fullpath[512];
@@ -916,7 +990,7 @@ bool drmkms_timing::update_mode(modeline *mode)
 		}
 	}
 
-	if (fd != m_hook_fd) drmDropMaster(fd);
+	if (can_drop_master && fd != m_hook_fd) drmDropMaster(fd);
 	return success;
 }
 
@@ -972,7 +1046,7 @@ bool drmkms_timing::add_mode(modeline *mode)
 	}
 	while(false);
 
-	if (fd != m_hook_fd) drmDropMaster(fd);
+	if (can_drop_master && fd != m_hook_fd) drmDropMaster(fd);
 	return success;
 }
 
@@ -1131,7 +1205,7 @@ bool drmkms_timing::delete_mode(modeline *mode)
 		return false;
 
 	int ret = drmModeDetachMode(fd, m_desktop_output, drmmode);
-	if (fd != m_hook_fd) drmDropMaster(fd);
+	if (can_drop_master && fd != m_hook_fd) drmDropMaster(fd);
 	if (ret != 0)
 	{
 		log_error("DRM/KMS: <%d> (delete_mode) [ERROR] failed removing mode %s (ret=%d)\n", m_id, drmmode->name, ret);

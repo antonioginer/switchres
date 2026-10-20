@@ -78,6 +78,12 @@ else
     CPPFLAGS += -DSR_WITH_WAYLAND
     EXTRA_LIBS += wayland-client
     SRC += custom_video_wayland.cpp
+    # DRM/KMS under a Wayland compositor, on a connector leased by it
+    ifneq ($(HAS_VALID_DRMKMS),1)
+        WAYLAND_PROTOCOLS += drm-lease-v1
+        CPPFLAGS += -DSR_WITH_DRM_LEASE
+        SRC += drm_lease.cpp
+    endif
     PROTOCOL_OBJS = $(WAYLAND_PROTOCOLS:=-protocol.o)
     PROTOCOL_HEADERS = $(WAYLAND_PROTOCOLS:=-client-protocol.h)
 endif
@@ -154,6 +160,8 @@ OBJS = $(SRC:.cpp=.o) $(PROTOCOL_OBJS)
 	$(CROSS_COMPILE)$(CC) -c -fPIC $(shell $(PKG_CONFIG) --cflags wayland-client) $< -o $@
 
 custom_video_wayland.o: $(PROTOCOL_HEADERS) custom_video_wayland.h
+drm_lease.o: $(PROTOCOL_HEADERS) drm_lease.h
+custom_video_drmkms.o: custom_video_drmkms.h drm_lease.h
 custom_video.o: custom_video_wayland.h
 
 all: $(OBJS) $(MAIN).cpp $(TARGET_LIB) prepare_pkg_config
