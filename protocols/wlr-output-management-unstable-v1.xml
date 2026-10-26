@@ -693,7 +693,8 @@
         must be non-zero, otherwise the invalid_custom_timings protocol error
         is raised. The compositor may still reject timings that
         the hardware cannot drive by sending the failed event on the
-        configuration.
+        configuration. It never applies other timings instead: if the exact
+        timings can't be programmed, the configuration fails.
 
         Once applied, the compositor advertises the mode as a regular
         zwlr_output_mode_v1 object with matching timings and name. The mode
