@@ -843,6 +843,11 @@ int drmkms_timing::get_master_fd()
 #ifdef SR_WITH_DRM_LEASE
 	if (mp_lease)
 	{
+		if (mp_lease->revoked())
+		{
+			log_error("DRM/KMS: <%d> [ERROR] the compositor revoked the lease of %s\n", m_id, mp_lease->connector_name());
+			return -1;
+		}
 		return m_drm_fd;
 	}
 #endif
