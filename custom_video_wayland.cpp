@@ -452,6 +452,18 @@ bool wayland_timing::init()
 		m_proto == PROTO_WLR ? m_manager_version : m_kde_version,
 		m_custom_timings ? "custom timings supported" : "custom timings not supported, only advertised modes can be used");
 
+	// SR- modes left behind by an instance which didn't exit cleanly. KDE modes
+	// have no names, ours can't be told apart there.
+	if (m_proto == PROTO_WLR && m_custom_timings)
+	{
+		std::vector<wayland_mode *> stale;
+		for (auto m : m_head->modes)
+			if (is_sr_mode(m) && m != m_head->current_mode)
+				stale.push_back(m);
+		for (auto m : stale)
+			remove_mode(m);
+	}
+
 	return true;
 }
 
@@ -1059,6 +1071,28 @@ bool wayland_timing::set_timing(modeline *mode)
 	if (!apply(mode, existing))
 	{
 		log_error("Wayland: <%d> (set_timing) [ERROR] the compositor rejected the mode\n", m_id);
+		return false;
+	}
+
+	// Check the mode the compositor reports as current
+	wayland_mode *current = m_head->current_mode;
+	bool applied = current != nullptr && current == existing;
+	if (!applied && current != nullptr && current->has_timings && m_custom_timings)
+	{
+		wl_timings t;
+		modeline_to_timings(mode, &t);
+		applied = same_timings(&current->timings, &t);
+	}
+	if (!applied)
+	{
+		if (current != nullptr && current->has_timings)
+		{
+			const wl_timings *c = &current->timings;
+			log_error("Wayland: <%d> (set_timing) [ERROR] the compositor applied other timings: %.6f %d %d %d %d %d %d %d %d flags 0x%x\n", m_id,
+				c->clock / 1000.0, c->hdisplay, c->hsync_start, c->hsync_end, c->htotal, c->vdisplay, c->vsync_start, c->vsync_end, c->vtotal, c->flags);
+		}
+		else
+			log_error("Wayland: <%d> (set_timing) [ERROR] the compositor didn't apply the mode\n", m_id);
 		return false;
 	}
 
