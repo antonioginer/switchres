@@ -25,6 +25,7 @@ class resync_handler
 		resync_handler();
 		~resync_handler();
 
+		bool reset();
 		void wait();
 
 	private:
@@ -35,9 +36,8 @@ class resync_handler
 
 		HWND m_hwnd;
 		DWORD my_thread;
-		bool m_is_notified_1;
-		bool m_is_notified_2;
-		HANDLE m_event;
+		enum { ARRIVAL, NODES_CHANGED, EVENT_COUNT };
+		HANDLE m_events[EVENT_COUNT] = {};
 };
 
 #endif
