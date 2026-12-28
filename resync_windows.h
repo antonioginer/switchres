@@ -34,8 +34,7 @@ class resync_handler
 		static DWORD WINAPI handler_thread(LPVOID lpParameter);
 		DWORD handler_thread_wt();
 
-		HWND m_hwnd;
-		DWORD my_thread;
+		HWND m_hwnd = nullptr;
 		enum { ARRIVAL, NODES_CHANGED, EVENT_COUNT };
 		HANDLE m_events[EVENT_COUNT] = {};
 };

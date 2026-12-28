@@ -26,7 +26,11 @@ resync_handler::resync_handler()
 {
 	for (auto &event : m_events)
 		event = CreateEvent(NULL, TRUE, FALSE, NULL);
-	CreateThread(NULL, 0, handler_thread, (LPVOID)this, 0, &my_thread);
+
+	if (HANDLE thread = CreateThread(NULL, 0, handler_thread, this, 0, NULL))
+		CloseHandle(thread);
+	else
+		log_error("Switchres: could not create resync thread (%lu)\n", GetLastError());
 }
 
 //============================================================
@@ -35,7 +39,8 @@ resync_handler::resync_handler()
 
 resync_handler::~resync_handler()
 {
-	SendMessage(m_hwnd, WM_CLOSE, 0, 0);
+	if (m_hwnd) SendMessage(m_hwnd, WM_CLOSE, 0, 0);
+
 	for (auto event : m_events)
 		if (event) CloseHandle(event);
 }
@@ -71,6 +76,12 @@ DWORD resync_handler::handler_thread_wt()
 	RegisterClassEx(&wc);
 
 	m_hwnd = CreateWindowEx(0, "resync_handler", NULL, WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, 640, 480, NULL, NULL, hinst, NULL);
+	if (!m_hwnd)
+	{
+		log_error("Switchres: could not create resync window (%lu)\n", GetLastError());
+		return -1;
+	}
+
 	SetWindowLongPtr(m_hwnd, GWLP_USERDATA, (LONG_PTR)this);
 
 	// Register notifications of display monitor events
@@ -88,6 +99,8 @@ DWORD resync_handler::handler_thread_wt()
 		TranslateMessage(&msg);
 		DispatchMessage(&msg);
 	}
+
+	if (hDeviceNotify) UnregisterDeviceNotification(hDeviceNotify);
 
 	return -1;
 }
@@ -176,6 +189,8 @@ LRESULT CALLBACK resync_handler::my_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam,
 
 		case WM_CLOSE:
 		{
+			// Detach the window to prevent further access to the resync handler
+			SetWindowLongPtr(hwnd, GWLP_USERDATA, 0);
 			PostQuitMessage(0);
 			return 0;
 		}
