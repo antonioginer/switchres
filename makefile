@@ -175,3 +175,7 @@ tests/test_restore_modes: $(OBJS)
 
 $(TESTS): %: %.cpp
 	$(FINAL_CXX) $(CPPFLAGS) $(CXXFLAGS) -I.. $< $(filter %.o %.a %.lib,$^) $(LIBS) -o $@
+
+# Interactive backend diagnostics (built on demand).
+tests/test_backend: tests/test_backend.cpp $(OBJS)
+	$(FINAL_CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(OBJS) $(LIBS) -o $@
