@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <cstdint>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
@@ -588,12 +589,12 @@ bool drmkms_timing::init()
 			drm_name = devices[num]->nodes[DRM_NODE_PRIMARY];
 		else continue;
 
-		if (!access(drm_name, F_OK) == 0)
-		{
-			log_error("DRM/KMS: <%d> (init) [ERROR] cannot open device %s\n", m_id, drm_name);
-			break;
-		}
 		m_drm_fd = open(drm_name, O_RDWR | O_CLOEXEC);
+		if (m_drm_fd < 0)
+		{
+			log_error("DRM/KMS: <%d> (init) [ERROR] cannot open device %s: %s\n", m_id, drm_name, strerror(errno));
+			continue;
+		}
 
 		drmVersion *version = drmGetVersion(m_drm_fd);
 		log_verbose("DRM/KMS: <%d> (init) version %d.%d.%d type %s\n", m_id, version->version_major, version->version_minor, version->version_patchlevel, version->name);
@@ -606,10 +607,17 @@ bool drmkms_timing::init()
 		if (!check_dumb)
 		{
 			log_error("DRM/KMS: <%d> (init) [ERROR] dumb buffer not supported\n", m_id);
+			close(m_drm_fd);
 			continue;
 		}
 
 		p_res = drmModeGetResources(m_drm_fd);
+		if (!p_res)
+		{
+			log_error("DRM/KMS: <%d> (init) [ERROR] cannot get DRM resources for %s\n", m_id, drm_name);
+			close(m_drm_fd);
+			continue;
+		}
 
 		for (int i = 0; i < p_res->count_connectors; i++)
 		{
